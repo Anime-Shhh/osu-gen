@@ -111,13 +111,24 @@ def lr_at(step: int, cfg: TrainConfig) -> float:
     return cfg.lr * (1 - frac * (1 - cfg.min_lr_ratio))
 
 
-def _param_groups(model: torch.nn.Module, wd: float):
-    decay, no_decay = [], []
+STYLE_PARAMS = ("mapper_embed.", "tag_embed.")
+
+
+def _param_groups(model: torch.nn.Module, wd: float, style_lr_mult: float = 1.0):
+    """AdamW groups. The mapper/tag embedding rows each see a gradient only when their mapper or tag is in the
+    batch (well under 1% of steps for most), so with style_lr_mult != 1 they get their own, faster group."""
+    decay, no_decay, style = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        (no_decay if p.ndim < 2 or "embed" in name or "null" in name else decay).append(p)
-    return [{"params": decay, "weight_decay": wd}, {"params": no_decay, "weight_decay": 0.0}]
+        if style_lr_mult != 1.0 and name.startswith(STYLE_PARAMS):
+            style.append(p)
+        else:
+            (no_decay if p.ndim < 2 or "embed" in name or "null" in name else decay).append(p)
+    groups = [{"params": decay, "weight_decay": wd}, {"params": no_decay, "weight_decay": 0.0}]
+    if style:
+        groups.append({"params": style, "weight_decay": 0.0, "lr_mult": style_lr_mult})
+    return groups
 
 
 class Trainer:
@@ -251,7 +262,7 @@ class Trainer:
             # conditioning embedding) may be missing; a resume below replaces all of this anyway.
             src = torch.load(cfg.extra["init_from"], map_location="cpu", weights_only=False)
             missing, unexpected = self.raw.load_state_dict(src["ema"], strict=False)
-            if unexpected or any(not k.startswith("mapper_embed") for k in missing):
+            if unexpected or any(not k.startswith(STYLE_PARAMS) for k in missing):
                 raise RuntimeError(f"init_from mismatch: missing {missing}, unexpected {unexpected}")
             if self.is_main:
                 print(f"[train] initialised from {cfg.extra['init_from']} (step {src.get('step')}); new: {missing}",
@@ -266,7 +277,8 @@ class Trainer:
             model = torch.nn.parallel.DistributedDataParallel(
                 self.raw, device_ids=[self.local] if self.device.type == "cuda" else None,
                 find_unused_parameters=False, broadcast_buffers=False)
-        self.opt = torch.optim.AdamW(_param_groups(self.raw, cfg.weight_decay), lr=cfg.lr, betas=cfg.betas,
+        self.opt = torch.optim.AdamW(_param_groups(self.raw, cfg.weight_decay,
+                                                   float(cfg.extra.get("style_lr_mult", 1.0))), lr=cfg.lr, betas=cfg.betas,
                                      fused=self.device.type == "cuda")
         step, best = self._try_resume()
         budget = float(cfg.extra.get("budget_gpu_hours", 0) or 0)
@@ -304,7 +316,7 @@ class Trainer:
         model.train()
         while step < cfg.max_steps:
             for g in self.opt.param_groups:
-                g["lr"] = lr_at(step, cfg)
+                g["lr"] = lr_at(step, cfg) * g.get("lr_mult", 1.0)
             logs_sum: dict[str, float] = {}
             for micro in range(cfg.accum):
                 batch = _to_device(next(batches), self.device)
@@ -377,6 +389,8 @@ class Trainer:
             value = metrics.get("select")
             if value is not None and math.isfinite(value):
                 better = best is None or (value > best if self.cfg.select_mode == "max" else value < best)
+                if self.cfg.extra.get("best_is_last"):
+                    better = True
                 if better:
                     best = float(value)
                     with io.atomic_path(self.run / "best.pt") as tmp:

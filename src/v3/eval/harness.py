@@ -129,7 +129,8 @@ def select_best(candidates: list[dict], stars: float) -> dict | None:
 def run_generate(root: Path, set_name: str, system: str, rhythm_run: Path, placement_run: Path,
                  timing_run: Path | None, shard: int, shards: int, n_rhythm: int, n_place: int, seed: int,
                  cfg: float, pattern_temperature: float | None = None, declutter: bool = True,
-                 slider_bias: float | None = None) -> None:
+                 slider_bias: float | None = None, mapper: str = "none", tags: str = "none",
+                 style_scale: float = 1.0) -> None:
     """GPU job: one map per eval chart with the chart's own conditioning. Resumes per chart."""
     import torch
     from src.v3.data.osu import RedLine
@@ -144,6 +145,28 @@ def run_generate(root: Path, set_name: str, system: str, rhythm_run: Path, place
     from src.v3.infer.pipeline import SLIDER_BIAS
     binding["slider_bias"] = SLIDER_BIAS if slider_bias is None else slider_bias
     binding["g_declutter"] = declutter
+    # Style (models trained with a style table): "none" = no style, "chart" = each chart's own mapper / tags,
+    # anything else = that mapper name / comma-separated tags for every chart (style tests).
+    style_of, fixed_mapper, fixed_tags = {}, 0, []
+    if mapper != "none" or tags != "none":
+        from src.v3.data import style_table as STYLE
+        name = STYLE.table_name_for_run(rhythm_run)
+        table = STYLE.load(root, name) if name else None
+        if table is None:
+            raise SystemExit("--mapper / --tags need a model trained with a style table")
+        style_of = table["charts"]
+        try:
+            fixed_mapper = 0 if mapper in ("none", "chart") else STYLE.mapper_id(table, mapper)
+            fixed_tags = [] if tags in ("none", "chart") else STYLE.tag_ids(table, tags.split(","))
+        except KeyError as error:
+            raise SystemExit(str(error))
+        binding.update({"mapper": mapper, "tags": tags, "style_table": name})
+    if style_scale != 1.0:
+        binding["style_scale"] = style_scale
+
+    def chart_style(sha: str) -> tuple[int, list[int]]:
+        own_mapper, own_tags = style_of.get(sha, (0, []))
+        return (own_mapper if mapper == "chart" else fixed_mapper, list(own_tags) if tags == "chart" else fixed_tags)
     out, raw_out = prepare_system(root, set_name, system, binding)
     status = root / "evals" / set_name / "status" / f"generate-{system}-{shard:03d}.json"
     io.write_status(status, "running", system=system)
@@ -171,7 +194,8 @@ def run_generate(root: Path, set_name: str, system: str, rhythm_run: Path, place
                                       n_rhythm=n_rhythm, n_place=n_place,
                                       seed=seed * 1_000_003 + int(sha[:8], 16) % (1 << 30), cfg=cfg,
                                       pattern_temperature=pattern_temperature, declutter=declutter,
-                                      slider_bias=binding["slider_bias"], title=sha[:12], artist="eval")
+                                      slider_bias=binding["slider_bias"], title=sha[:12], artist="eval",
+                                      mapper=chart_style(sha)[0], tags=chart_style(sha)[1], style_scale=style_scale)
             best, raw = res["best"], (res["candidates"][0] if res["candidates"] else None)
             record = {"cond": res["cond"], "red_lines": [[l.time_ms, l.beat_ms, l.meter] for l in res["lines"]],
                       "candidates": [strip_text(c) for c in res["candidates"]]}
@@ -493,13 +517,16 @@ def main(argv=None):
     p.add_argument("--no-declutter", action="store_true")
     p.add_argument("--slider-bias", type=float, default=None)
     p.add_argument("--allow-missing", action="store_true")
+    p.add_argument("--mapper", default="none", help="none | chart | a mapper name (style models only)")
+    p.add_argument("--tags", default="none", help='none | chart | "jumps,style/clean" (style models only)')
+    p.add_argument("--style-scale", type=float, default=1.0, help="style guidance strength (1 = as trained)")
     a = p.parse_args(argv)
     root = _root(a.data)
     if a.command == "generate":
         nr, ng = (int(x) for x in a.candidates.split("x"))
         run_generate(root, a.set, a.system, Path(a.rhythm_run), Path(a.placement_run),
                      Path(a.timing_run) if a.timing_run else None, array_task(a.shard), a.shards, nr, ng, a.seed, a.cfg,
-                     a.pattern_temperature, not a.no_declutter, a.slider_bias)
+                     a.pattern_temperature, not a.no_declutter, a.slider_bias, a.mapper, a.tags, a.style_scale)
     elif a.command == "ceiling":
         run_ceiling(root, a.set)
     elif a.command == "score":

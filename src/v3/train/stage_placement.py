@@ -8,10 +8,11 @@ import torch
 import torch.nn.functional as F
 
 from src.v3.common import io
-from src.v3.data import mappers as MAPPERS
+from src.v3.data import style_table as STYLE
 from src.v3.models.placement import PlacementModel, pack, sample, state_mask, to_pixels, exits, unpack, out_of_bounds
 from src.v3.train.data import DATA_ROOT, PlacementData, collate_placement
 from src.v3.train.loop import sample_rng
+from src.v3.train.stage_rhythm import RhythmStage, style_keep
 
 COND_KEEP = {"mapper": 0.6, "stars": 0.9, "ar": 0.7, "od": 0.7, "cs": 0.8, "hp": 0.7, "sm": 0.8, "era": 0.7, "source": 0.9}
 AUX_W = 0.1
@@ -42,17 +43,22 @@ def geometry_stats(hp: np.ndarray, kind: np.ndarray, time_ms: np.ndarray) -> dic
 
 class PlacementStage:
     def __init__(self, root: Path = DATA_ROOT, size: str = "base", seed: int = 0, val_charts: int = 32,
-                 teacher_p: float = 0.3, max_objects: int = 512, mappers: bool = False):
+                 teacher_p: float = 0.3, max_objects: int = 512, style: str | None = None):
         self.root, self.size, self.seed, self.val_n = Path(root), size, seed, val_charts
-        self.mappers = len(MAPPERS.load(self.root)["names"]) if mappers else 0
+        self._style_init(style)
         self.teacher_p, self.max_objects = teacher_p, max_objects
-        self.train = PlacementData(self.root, "train", max_objects=max_objects, seed=seed, teacher_p=teacher_p)
+        self.train = PlacementData(self.root, "train", max_objects=max_objects, seed=seed, teacher_p=teacher_p,
+                                   style=style or "mappers.json")
 
     def model_kwargs(self):
         return {"tiny": dict(d=128, depth=2, heads=4, frontend_width=64, cond_dim=64),
                 "small": dict(d=384, depth=8, heads=6),
                 "base": dict(d=512, depth=12, heads=8),
-                "large": dict(d=768, depth=16, heads=12)}[self.size] | ({"n_mappers": self.mappers} if self.mappers else {})
+                "large": dict(d=768, depth=16, heads=12)}[self.size] | self._style_kwargs()
+
+    _style_init = RhythmStage._style_init
+    _style_kwargs = RhythmStage._style_kwargs
+    _style_binding = RhythmStage._style_binding
 
     def build_model(self):
         return PlacementModel(**self.model_kwargs())
@@ -67,7 +73,7 @@ class PlacementStage:
         return {"stage": "placement", "size": self.size, "model": self.model_kwargs(), "teacher_p": self.teacher_p,
                 "max_objects": self.max_objects,
                 "manifest": io.sha256_file(self.root / "manifest" / "charts.jsonl"),
-                **({"mappers": io.sha256_file(self.root / "manifest" / "mappers.json")} if self.mappers else {})}
+                **self._style_binding()}
 
     def loss(self, model, batch, step):
         raw = model.module if hasattr(model, "module") else model
@@ -79,7 +85,7 @@ class PlacementStage:
         t = torch.sigmoid(torch.randn(b, device=dev))
         tt = t[:, None, None]
         xt = (1 - tt) * x0 + tt * x1
-        keep = {k: torch.rand(b, device=dev) < p for k, p in COND_KEEP.items()}
+        keep = style_keep({k: torch.rand(b, device=dev) < p for k, p in COND_KEEP.items()}, batch, dev)
         cond = raw.condition(batch, t, keep)
         tokens = raw.encode(batch, audio_keep=torch.rand(b, device=dev) >= 0.1)
         x_sc = torch.zeros_like(xt)
@@ -124,7 +130,7 @@ class PlacementStage:
     def _val_items(self):
         if not hasattr(self, "_val"):
             data = PlacementData(self.root, "val", max_objects=self.max_objects, seed=self.seed, augment=False,
-                                 teacher_p=0.0)
+                                 teacher_p=0.0, style=self.style or "mappers.json")
             order = sorted(range(len(data.rows)), key=lambda i: data.rows[i]["chart_sha256"])
             picks = order[:: max(1, len(order) // self.val_n)][: self.val_n]
             self._val = [data.make(i, sample_rng(self.seed, i, 99), start=0) for i in picks]

@@ -62,6 +62,12 @@ def mapped_region(feats: np.ndarray) -> tuple[float, float]:
     return float(on[0] * A.FRAME_MS), float(on[-1] * A.FRAME_MS)
 
 
+def style_batch(cond, n, device) -> dict:
+    tags = list(cond.get("tags") or []) or [0]
+    return {"mapper": torch.full((n,), int(cond.get("mapper", 0)), dtype=torch.long, device=device),
+            "tags": torch.tensor([tags] * n, dtype=torch.long, device=device)}
+
+
 def rhythm_batch(grid, norm_feats, cond, n, device):
     L = len(grid)
     slot_ms = grid.start_ms[:, None] + SLOT_FRAC[None, :] * grid.beat_ms[:, None]
@@ -74,7 +80,7 @@ def rhythm_batch(grid, norm_feats, cond, n, device):
     for k in ("stars", "ar", "od", "cs", "hp", "bpm", "sm"):
         b[k] = torch.full((n,), float(cond[k]), device=device)
     b["era"] = torch.full((n,), int(cond["era"]), dtype=torch.long, device=device)
-    b["mapper"] = torch.full((n,), int(cond.get("mapper", 0)), dtype=torch.long, device=device)
+    b.update(style_batch(cond, n, device))
     return b
 
 
@@ -105,7 +111,7 @@ def placement_batch(events, grid, norm_feats, cond, sm, n, device):
     b["sm"] = torch.full((n,), float(sm), device=device)
     b["era"] = torch.full((n,), int(cond["era"]), dtype=torch.long, device=device)
     b["source"] = torch.zeros(n, dtype=torch.long, device=device)       # always generate in human mode
-    b["mapper"] = torch.full((n,), int(cond.get("mapper", 0)), dtype=torch.long, device=device)
+    b.update(style_batch(cond, n, device))
     return b
 
 
@@ -186,10 +192,11 @@ def generate_candidates(M: dict, feats: np.ndarray, *, stars: float, ar: float, 
                         cfg: float = 1.5, title: str = "", artist: str = "", audio_name: str = "audio.mp3",
                         pattern_temperature: float | None = None, declutter: bool = True,
                         slider_bias: float | None = None, sm: float | None = None, mapper: int = 0,
-                        progress=None) -> dict:
+                        tags: list[int] | None = None, style_scale: float = 1.0, progress=None) -> dict:
     """Raw (un-normalized) features [T, 130] -> every exported, re-checked candidate plus the selection.
 
     ``red_lines`` (audio-time RedLine list) replaces the timing model: the oracle-grid evaluation mode.
+    ``mapper`` / ``tags`` (ids from the style table; style models only) choose a style, ``style_scale`` its strength.
     ``progress(fraction)`` is called as the stages finish (rhythm sampling is about 40% of the time).
     """
     tick = progress or (lambda f: None)
@@ -208,7 +215,7 @@ def generate_candidates(M: dict, feats: np.ndarray, *, stars: float, ar: float, 
     if sm is None:
         sm = M["meta"]["slider_multiplier_by_star"].get(str(min(int(stars), 9)), 1.4)
     cond = {"stars": stars, "ar": ar, "od": od, "cs": cs, "hp": hp, "bpm": main_bpm(lines, region), "sm": sm,
-            "era": resolve_era(M["meta"], era), "mapper": int(mapper)}
+            "era": resolve_era(M["meta"], era), "mapper": int(mapper), "tags": [int(t) for t in tags or []]}
     tick(0.05)
     vocab, rmodel, gmodel = M["vocab"], M["rhythm"], M["placement"]
     patterns = vocab["patterns"]
@@ -216,7 +223,8 @@ def generate_candidates(M: dict, feats: np.ndarray, *, stars: float, ar: float, 
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16_ok(device)):
         state, logp = rmodel.sample(rhythm_batch(grid, nf, cond, n_rhythm, device), steps=48, cfg=cfg, generator=gen,
                                     pattern_temperature=pattern_temperature,
-                                    slider_bias=SLIDER_BIAS if slider_bias is None else slider_bias)
+                                    slider_bias=SLIDER_BIAS if slider_bias is None else slider_bias,
+                                    style_scale=style_scale)
     tick(0.4)
     na = {name: rmodel.na_id(name) for name in ATTRS}
     candidates = []
@@ -229,7 +237,7 @@ def generate_candidates(M: dict, feats: np.ndarray, *, stars: float, ar: float, 
             continue
         with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16_ok(device)):
             g = place_sample(gmodel, placement_batch(events, grid, nf, cond, sm, n_place, device), steps=32, generator=gen,
-                             clear=declutter)
+                             clear=declutter, style_scale=style_scale)
         for p in range(n_place):
             placed = [Placed(float(g["head_px"][p, i, 0]), float(g["head_px"][p, i, 1]),
                              g["path_px"][p, i].float().cpu().numpy() if e.kind == 1 else None)

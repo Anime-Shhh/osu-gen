@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from src.v3.common import io
-from src.v3.data import mappers as MAPPERS
+from src.v3.data import style_table as STYLE
 from src.v3.data.audio import FRAME_MS
 from src.v3.data.grid import SLOT_TICKS
 from src.v3.eval.match import onset_scores, short_pair_recall
@@ -21,14 +21,23 @@ from src.v3.train.loop import sample_rng
 SPAN_MASK_P = 0.25
 AUDIO_DROP = 0.10
 COND_KEEP = {"mapper": 0.6, "stars": 0.9, "ar": 0.7, "od": 0.7, "cs": 0.7, "hp": 0.7, "bpm": 0.8, "era": 0.7}
+TAGS_KEEP, TAG_DROP = 0.5, 0.25
+
+
+def style_keep(keep: dict, batch, dev) -> dict:
+    """Tags are dropped per chart (TAGS_KEEP) and one by one (TAG_DROP), so any subset is a valid input."""
+    if "tags" in batch:
+        b, n = batch["tags"].shape
+        keep["tags"] = (torch.rand(b, 1, device=dev) < TAGS_KEEP) & (torch.rand(b, n, device=dev) >= TAG_DROP)
+    return keep
 
 
 class RhythmStage:
     def __init__(self, root: Path = DATA_ROOT, size: str = "base", seed: int = 0, val_charts: int = 32,
-                 max_beats: int = 384, mappers: bool = False):
+                 max_beats: int = 384, style: str | None = None):
         self.root, self.size, self.seed, self.val_n, self.max_beats = Path(root), size, seed, val_charts, max_beats
-        self.mappers = len(MAPPERS.load(self.root)["names"]) if mappers else 0
-        self.train = RhythmData(self.root, "train", max_beats=max_beats, seed=seed)
+        self._style_init(style)
+        self.train = RhythmData(self.root, "train", max_beats=max_beats, seed=seed, style=style or "mappers.json")
         self.vocab = io.read_json(self.root / "manifest" / "vocab.json")
 
     def model_kwargs(self) -> dict[str, Any]:
@@ -36,7 +45,25 @@ class RhythmStage:
                  "small": dict(d=384, depth=8, heads=6, frontend_width=128),
                  "base": dict(d=512, depth=12, heads=8, frontend_width=192),
                  "large": dict(d=768, depth=16, heads=12, frontend_width=256)}
-        return sizes[self.size] | ({"n_mappers": self.mappers} if self.mappers else {})
+        return sizes[self.size] | self._style_kwargs()
+
+    def _style_init(self, style: str | None):
+        """style: a manifest table (style.json, or the older mappers.json) -> mapper and tag vocabulary sizes."""
+        self.style = style
+        table = STYLE.load(self.root, style) if style else None
+        if style and table is None:
+            raise SystemExit(f"--style needs manifest/{style}")
+        self.mappers = len(table["mappers"]["names"]) if table else 0
+        self.n_tags = len(table["tags"]["names"]) if table else 0
+
+    def _style_kwargs(self) -> dict:
+        return ({"n_mappers": self.mappers} if self.mappers else {}) | ({"n_tags": self.n_tags} if self.n_tags else {})
+
+    def _style_binding(self) -> dict:
+        if not self.style:
+            return {}
+        sha = io.sha256_file(self.root / "manifest" / self.style)
+        return {"mappers": sha} if self.style == "mappers.json" else {"style": self.style, "style_sha256": sha}
 
     def build_model(self):
         return RhythmModel(self.vocab["patterns"], self.train.K, self.train.n_dur, self.train.n_sv,
@@ -52,7 +79,7 @@ class RhythmStage:
         return {"stage": "rhythm", "size": self.size, "model": self.model_kwargs(), "max_beats": self.max_beats,
                 "manifest": io.sha256_file(self.root / "manifest" / "charts.jsonl"),
                 "vocab": io.sha256_file(self.root / "manifest" / "vocab.json"),
-                **({"mappers": io.sha256_file(self.root / "manifest" / "mappers.json")} if self.mappers else {})}
+                **self._style_binding()}
 
     # --------------------------------------------------------------- loss
     def loss(self, model, batch, step):
@@ -82,7 +109,7 @@ class RhythmStage:
             ids = torch.where(tgt < 0, raw.na_id(name), tgt)
             attrs.append(torch.where(ma[..., j], raw.mask_id(name), ids))
         state["attrs"] = torch.stack(attrs, -1)
-        keep = {k: torch.rand(b, device=dev) < p for k, p in COND_KEEP.items()}
+        keep = style_keep({k: torch.rand(b, device=dev) < p for k, p in COND_KEEP.items()}, batch, dev)
         cond = raw.condition(batch, keep)
         audio_keep = torch.rand(b, device=dev) >= AUDIO_DROP
         emb = raw.encode_audio(batch["audio"], batch["slot_pos"])
@@ -110,7 +137,8 @@ class RhythmStage:
     def _val_items(self):
         """Fixed validation crops (human grid), each starting just before the chart's first onset."""
         if not hasattr(self, "_val"):
-            data = RhythmData(self.root, "val", max_beats=self.max_beats, seed=self.seed, augment=False)
+            data = RhythmData(self.root, "val", max_beats=self.max_beats, seed=self.seed, augment=False,
+                              style=self.style or "mappers.json")
             order = sorted(range(len(data.rows)), key=lambda i: data.rows[i]["chart_sha256"])
             picks = order[:: max(1, len(order) // self.val_n)][: self.val_n]
             items = []

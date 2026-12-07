@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .blocks import Backbone, ConvFrontend, FourierScalar, gather_frames
+from .blocks import Backbone, ConvFrontend, FourierScalar, gather_frames, no_style, style_condition
 
 ATTRS = ("kind", "dur", "spans", "nc", "stack")
 
@@ -24,7 +24,7 @@ class RhythmModel(nn.Module):
     def __init__(self, patterns: list[int], K: int, n_dur: int, n_sv: int, *, spinner_beats: int = 32,
                  d: int = 512, depth: int = 12, heads: int = 8, audio_dim: int = 130, slot_dim: int = 32,
                  frontend_width: int = 192, attr_dim: int = 64, cond_dim: int = 256, dropout: float = 0.1,
-                 n_mappers: int = 0):
+                 n_mappers: int = 0, n_tags: int = 0):
         super().__init__()
         masks = torch.tensor([0] + list(patterns), dtype=torch.long)
         bits = ((masks[:, None] >> torch.arange(24)) & 1).bool()
@@ -52,6 +52,10 @@ class RhythmModel(nn.Module):
         if n_mappers:
             self.mapper_embed = nn.Embedding(n_mappers + 1, cond_dim)
             nn.init.zeros_(self.mapper_embed.weight)
+        self.n_tags = n_tags                                                  # voted style tags, summed; 0 = padding
+        if n_tags:
+            self.tag_embed = nn.Embedding(n_tags + 1, cond_dim, padding_idx=0)
+            nn.init.zeros_(self.tag_embed.weight)
         self.backbone = Backbone(d, depth, heads, cond_dim, dropout, rope_base=1000.0)
         self.out_pattern = nn.Linear(d, self.P)
         self.out_attr = nn.Linear(d, K * sum(self.sizes.values()))
@@ -79,14 +83,7 @@ class RhythmModel(nn.Module):
         era = batch["era"].clamp(0, 8)
         if "era" in keep:
             era = torch.where(keep["era"], era, torch.full_like(era, 9))
-        c = c + self.era_embed(era)
-        if self.n_mappers:
-            mapper = batch.get("mapper")
-            mapper = torch.zeros_like(era) if mapper is None else mapper.clamp(0, self.n_mappers)
-            if "mapper" in keep:
-                mapper = torch.where(keep["mapper"], mapper, torch.zeros_like(mapper))
-            c = c + self.mapper_embed(mapper)
-        return c
+        return c + self.era_embed(era) + style_condition(self, batch, keep, era)
 
     def forward(self, state, audio_emb, audio_keep, cond, batch, bim_keep=None):
         """state: pattern [B,L], attrs [B,L,K,5], sv [B,L] (ids incl. NA/MASK)."""
@@ -112,7 +109,7 @@ class RhythmModel(nn.Module):
     @torch.no_grad()
     def sample(self, batch, steps: int = 48, cfg: float = 1.5, temperature: float = 1.0,
                generator: torch.Generator | None = None, pattern_temperature: float | None = None,
-               slider_bias: float = 0.0):
+               slider_bias: float = 0.0, style_scale: float = 1.0):
         """Masked-diffusion sampling that only shows the network states the training data can produce.
 
         In training targets a circle's ``dur`` / ``spans`` and the SV of a beat without a slider are N/A, so a
@@ -128,6 +125,9 @@ class RhythmModel(nn.Module):
         ``slider_bias`` is added to the slider logit of ``kind`` when kinds are drawn. The network is calibrated
         under training corruption (mean P(slider) 0.450 vs 0.451 true on held-out crops), but from its own samples
         it draws fewer sliders than humans place (0.41 on human patterns, 0.37 on its own), so inference shifts it.
+
+        ``style_scale`` > 1 strengthens the mapper / tag inputs (guidance between the prediction with and without
+        them); 1 uses them as trained.
         """
         dev = batch["mask"].device
         b, l = batch["mask"].shape
@@ -135,6 +135,8 @@ class RhythmModel(nn.Module):
         KIND, DUR, SPANS, NC, STACK = (ATTRS.index(n) for n in ATTRS)
         emb = self.encode_audio(batch["audio"], batch["slot_pos"])
         cond = self.condition(batch)
+        styled = style_scale != 1.0 and (getattr(self, "n_mappers", 0) or getattr(self, "n_tags", 0))
+        cond_plain = self.condition(batch, no_style(b, dev)) if styled else None
         on = torch.ones(b, dtype=torch.bool, device=dev)
         state = {"pattern": torch.full((b, l), self.mask_id("pattern"), device=dev, dtype=torch.long),
                  "attrs": torch.stack([torch.full((b, l, K), self.mask_id(n), device=dev, dtype=torch.long)
@@ -158,10 +160,14 @@ class RhythmModel(nn.Module):
 
         def forward():
             out_c = self(state, emb, on, cond, batch)
-            if cfg == 1.0:
-                return out_c
-            out_u = self(state, emb, ~on, cond, batch)
-            return {k: out_u[k] + cfg * (out_c[k] - out_u[k]) for k in out_c}
+            out = out_c
+            if cfg != 1.0:
+                out_u = self(state, emb, ~on, cond, batch)
+                out = {k: out_u[k] + cfg * (out_c[k] - out_u[k]) for k in out_c}
+            if styled:     # style guidance: move further along (with style - without style)
+                out_p = self(state, emb, on, cond_plain, batch)
+                out = {k: out[k] + (style_scale - 1.0) * (out_c[k] - out_p[k]) for k in out}
+            return out
 
         def put(j, where, values):
             state["attrs"][..., j] = torch.where(where, values, state["attrs"][..., j])

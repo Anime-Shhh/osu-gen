@@ -168,3 +168,27 @@ def gather_frames(feats: torch.Tensor, frame_pos: torch.Tensor) -> torch.Tensor:
     a = torch.gather(feats, 1, idx_lo)
     z = torch.gather(feats, 1, (idx_lo + 1).clamp(max=t - 1))
     return (a * (1 - w) + z * w).reshape(*shape, c)
+
+
+def style_condition(model, batch, keep, like: torch.Tensor):
+    """Mapper and tag embeddings (zero when absent or dropped). keep["mapper"]: [B]; keep["tags"]: [B] or [B, T]."""
+    c = 0
+    if getattr(model, "n_mappers", 0):
+        mapper = batch.get("mapper")
+        mapper = torch.zeros_like(like) if mapper is None else mapper.clamp(0, model.n_mappers)
+        if "mapper" in keep:
+            mapper = torch.where(keep["mapper"], mapper, torch.zeros_like(mapper))
+        c = c + model.mapper_embed(mapper)
+    if getattr(model, "n_tags", 0) and batch.get("tags") is not None:
+        tags = batch["tags"].clamp(0, model.n_tags)
+        if "tags" in keep:
+            k = keep["tags"]
+            tags = torch.where(k if k.dim() == 2 else k[:, None], tags, torch.zeros_like(tags))
+        c = c + model.tag_embed(tags).sum(1)
+    return c
+
+
+def no_style(b: int, dev) -> dict:
+    """keep-mask that drops the mapper and tags (the "no style" prediction for style guidance)."""
+    off = torch.zeros(b, dtype=torch.bool, device=dev)
+    return {"mapper": off, "tags": off}

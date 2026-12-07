@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .blocks import Backbone, ConvFrontend, FourierScalar, gather_frames
+from .blocks import Backbone, ConvFrontend, FourierScalar, gather_frames, no_style, style_condition
 
 H = 32
 STATE = 2 + 2 * H
@@ -44,7 +44,7 @@ def out_of_bounds(hp, pts, kind, tol: float = 1.0):
 class PlacementModel(nn.Module):
     def __init__(self, *, d: int = 512, depth: int = 12, heads: int = 8, audio_dim: int = 130, audio_feat: int = 48,
                  frontend_width: int = 128, cond_dim: int = 256, n_scal: int = 6, dropout: float = 0.1,
-                 n_mappers: int = 0):
+                 n_mappers: int = 0, n_tags: int = 0):
         super().__init__()
         self.frontend = ConvFrontend(audio_dim, frontend_width, audio_feat, depth=5)
         self.audio_in = nn.Linear(5 * audio_feat, d)
@@ -61,6 +61,10 @@ class PlacementModel(nn.Module):
         if n_mappers:
             self.mapper_embed = nn.Embedding(n_mappers + 1, cond_dim)
             nn.init.zeros_(self.mapper_embed.weight)                          # fine-tune starts as the base model
+        self.n_tags = n_tags
+        if n_tags:
+            self.tag_embed = nn.Embedding(n_tags + 1, cond_dim, padding_idx=0)
+            nn.init.zeros_(self.tag_embed.weight)
         self.backbone = Backbone(d, depth, heads, cond_dim, dropout, rope_base=1000.0)
         self.out = nn.Linear(d, STATE)
         nn.init.zeros_(self.out.weight)
@@ -77,14 +81,7 @@ class PlacementModel(nn.Module):
         source = batch["source"]
         if "source" in keep:
             source = torch.where(keep["source"], source, torch.full_like(source, 2))
-        c = c + self.era_embed(era) + self.source_embed(source)
-        if self.n_mappers:
-            mapper = batch.get("mapper")
-            mapper = torch.zeros_like(era) if mapper is None else mapper.clamp(0, self.n_mappers)
-            if "mapper" in keep:
-                mapper = torch.where(keep["mapper"], mapper, torch.zeros_like(mapper))
-            c = c + self.mapper_embed(mapper)
-        return c
+        return c + self.era_embed(era) + self.source_embed(source) + style_condition(self, batch, keep, era)
 
     def encode(self, batch, audio_keep=None):
         feats = self.frontend(batch["audio"])
@@ -395,7 +392,8 @@ def snap_near_stacks(hp, pts, batch):
 
 @torch.no_grad()
 def sample(model, batch, steps: int = 32, project_from: float = 0.7, cfg: float = 1.0,
-           generator: torch.Generator | None = None, constrain: bool = True, clear: bool = True):
+           generator: torch.Generator | None = None, constrain: bool = True, clear: bool = True,
+           style_scale: float = 1.0):
     """Euler sampling (t: 0 noise -> 1 data). Returns head px, path px, pre-projection displacement.
     ``clear`` adds :func:`declutter` to the constraint (needs ``time_ms`` / ``end_ms`` in the batch)."""
     dev = batch["mask"].device
@@ -405,16 +403,20 @@ def sample(model, batch, steps: int = 32, project_from: float = 0.7, cfg: float 
     x_sc = torch.zeros_like(x)
     tokens = model.encode(batch)
     total_disp = torch.zeros(b, n, device=dev)
+    styled = style_scale != 1.0 and (getattr(model, "n_mappers", 0) or getattr(model, "n_tags", 0))
     cb = _cpu_batch(batch)      # constraints are per-object loops: run them on the CPU, not as tiny GPU kernels
     for i in range(steps):
         t = torch.full((b,), i / steps, device=dev)
         cond = model.condition(batch, t)
-        v = model(x, x_sc, t, tokens, cond, batch)
+        v_c = v = model(x, x_sc, t, tokens, cond, batch)
         if cfg != 1.0:
             cond_u = model.condition(batch, t, keep={k: torch.zeros(b, dtype=torch.bool, device=dev)
                                                      for k in ("stars", "ar", "od", "cs", "hp", "sm", "era")})
             v_u = model(x, x_sc, t, tokens, cond_u, batch)
             v = v_u + cfg * (v - v_u)
+        if styled:      # style guidance: move further along (with style - without style)
+            v_p = model(x, x_sc, t, tokens, model.condition(batch, t, keep=no_style(b, dev)), batch)
+            v = v + (style_scale - 1.0) * (v_c - v_p)
         tf = float(t[0])
         x1 = x + (1 - tf) * v
         if constrain and tf >= project_from:
