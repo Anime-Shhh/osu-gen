@@ -280,8 +280,14 @@ pulled apart. All of these are inference-time changes; the weights are unchanged
   overlap 1.0% → 2.9% [human 3.1%], doubles stacked 39% → 44% [41%], ¼-beat jumps 1.47 → 1.16 radii [1.24],
   slider share 0.36 → 0.40 [0.44], F1 unchanged.
 
+**Vocals vs beat (rap songs)** ([details](docs/v3/results/vocals-vs-beat.md)). Human mappers anchor on the
+drums in every genre; hip-hop mappers follow vocals the most. At the human tempo v3 follows vocals as often as
+human mappers do, hip hop included. The rap problem is tempo: T picks half or double the human tempo on 15 of
+60 held-out hip-hop songs (1–5 of 60 in other genres), and hip hop is 1.4% of the training charts.
+
 Open items:
 
+- tempo octave on hip hop (T picks half or double the human tempo on 25% of hip-hop songs);
 - one 8★ val300 chart has no valid candidate: its 800–3200 px sliders still leave the screen after export;
 - doubles style is less consistent within a map than a human's (humans tend to stack all near doubles or offset
   all of them);

@@ -6,6 +6,7 @@ responses are cached one file per set, so the crawl can stop and resume at any t
 
     python -m src.v3.data.osu_api crawl DATA_ROOT [--per-minute 50] [--limit N]
     python -m src.v3.data.osu_api join DATA_ROOT        # -> manifest/style_tags.json
+    python -m src.v3.data.osu_api genres DATA_ROOT      # -> osu_api/genres.json (set genre and language)
 
 Credentials: an osu! OAuth application (osu.ppy.sh/home/account/edit -> OAuth -> New OAuth Application) in
 ~/.config/osu-gen/osu-api.json as {"client_id": 123, "client_secret": "..."} (chmod 600), or the environment
@@ -161,9 +162,46 @@ def join(root: Path, min_votes: int = 2) -> dict:
     return result
 
 
+GENRES = {1: "unspecified", 2: "video game", 3: "anime", 4: "rock", 5: "pop", 6: "other", 7: "novelty",
+          9: "hip hop", 10: "electronic", 11: "metal", 12: "classical", 13: "folk", 14: "jazz"}
+LANGUAGES = {1: "unspecified", 2: "english", 3: "japanese", 4: "chinese", 5: "instrumental", 6: "korean",
+             7: "french", 8: "german", 9: "swedish", 10: "spanish", 11: "italian", 12: "russian", 13: "polish",
+             14: "other"}
+
+
+def genres(root: Path, per_minute: float = 50.0) -> dict:
+    """Genre and language of every set with a leaderboard (ranked, approved, loved, qualified), by paging the
+    search endpoint once per genre and per language (explicit maps included). Resumable per query."""
+    out = root / "osu_api" / "search"
+    client = Client(per_minute)
+    result = {"genre": {}, "language": {}, "genre_names": GENRES, "language_names": LANGUAGES}
+    for kind, key, ids in (("genre", "g", GENRES), ("language", "l", LANGUAGES)):
+        for gid in ids:
+            path = out / f"{kind}-{gid}.json"
+            state = io.read_json(path) if path.exists() else {"sets": [], "cursor": None, "done": False}
+            while not state["done"]:
+                q = {"m": 0, key: gid, "nsfw": "true"}
+                if state["cursor"]:
+                    q["cursor_string"] = state["cursor"]
+                data = client.get("/beatmapsets/search?" + urllib.parse.urlencode(q)) or {}
+                page = [b["id"] for b in data.get("beatmapsets", [])]
+                state["sets"] += page
+                state["cursor"] = data.get("cursor_string")
+                state["done"] = not page or not state["cursor"]
+                state["total"] = data.get("total")
+                io.write_json_atomic(path, state)
+            print(f"{kind} {ids[gid]}: {len(state['sets'])} sets (total {state.get('total')})", flush=True)
+            for sid in state["sets"]:
+                result[kind][str(sid)] = gid
+    ours = set(set_order(root))
+    result["coverage"] = {k: f"{sum(1 for s in ours if str(s) in result[k])}/{len(ours)}" for k in ("genre", "language")}
+    io.write_json_atomic(root / "osu_api" / "genres.json", result)
+    return result
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["crawl", "join"])
+    p.add_argument("cmd", choices=["crawl", "join", "genres"])
     p.add_argument("root", type=Path)
     p.add_argument("--per-minute", type=float, default=50.0)
     p.add_argument("--limit", type=int, default=0)
@@ -171,6 +209,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.cmd == "crawl":
         crawl(a.root, a.per_minute, a.limit)
+    elif a.cmd == "genres":
+        print(json.dumps(genres(a.root, a.per_minute)["coverage"]))
     else:
         print(json.dumps(join(a.root, a.min_votes)["stats"]))
 
